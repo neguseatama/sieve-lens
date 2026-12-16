@@ -74,7 +74,8 @@ Mask format: `H1H2H3H4-H5H6H7` (e.g., `1000-100`).
 
 | Format | Coverage | Dependencies |
 |--------|----------|--------------|
-| `.txt`, `.md` | Plain text, full character-level scanning | none (core) |
+| `.txt` | Plain text, full character-level scanning | none (core) |
+| `.md` | Plain text scanning plus comment observation (`%% ... %%`, `<!-- ... -->`) | none (core) |
 | `.html`, `.htm` | HTML with inline-style and `<style>` block concealment detection; optional external CSS resolution | none (core); `tinycss2` (optional) |
 | `.docx` | Body, comments, core properties, headers, footers, footnotes, endnotes; concealment observation (hidden-text formatting, near-invisible colour, tiny font, tracked deletions) | none (core) |
 | `.pdf` | Body text, metadata, annotations, invisible text (Tr 3), Form XObject text (Tr 3 / raw stream) | `pypdf` (optional) |
@@ -175,6 +176,12 @@ Mask format: `H1H2H3H4-H5H6H7` (e.g., `1000-100`).
   UTF-16/UTF-32 BOMs are refused outright and `errors="replace"` is
   never used. A CP932 detection adds one `encoding_name` diagnostics
   item; UTF-8 inputs observe exactly as before.
+
+- **Markdown comment observation** (since v0.25.0)  
+  Finds the hidden prose in Markdown comments: the `%% ... %%` and
+  `<!-- ... -->` blocks of a `.md` file become out-of-band `comment`
+  segments with the line of their opener, so text an AI reads while no
+  reader sees it reaches H5 like an HTML comment does.
 
 ## 📦 Installation
 

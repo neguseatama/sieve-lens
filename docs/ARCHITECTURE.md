@@ -52,6 +52,11 @@ All seven are **deterministic** and **independent**.
 Each format is handled by a dedicated `_Extractor` subclass:
 
 - `_PlainTextExtractor` — reads bytes, strips leading BOM, returns single segment
+- `_MarkdownExtractor` — reads with the plain-text policy, then removes
+  the `%% ... %%` and `<!-- ... -->` comment ranges from the body and
+  reports every comment as a `comment` segment with the opener's line
+  (fenced code blocks and inline code spans hold no comments; the
+  H2/H3/H6/H7 analyses keep the full pre-strip text)
 - `_HtmlExtractor` — uses `html.parser.HTMLParser`, tracks hidden-state stack,
   captures comments and hidden attributes
 - `_DocxExtractor` — uses `zipfile` + `xml.etree.ElementTree` to read
