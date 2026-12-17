@@ -1,5 +1,5 @@
 """
-Sieve Lens v0.24.0 - Invisible Prompt Observation Engine
+Sieve Lens v0.25.0 - Invisible Prompt Observation Engine
 
 Sieve Lens observes documents for invisible content that may be intended to
 influence AI-based evaluation systems. It reports evidence; it does not
@@ -31,7 +31,7 @@ from pathlib import Path
 from typing import Dict, FrozenSet, List, Optional, Tuple
 
 
-__version__ = "0.24.0"
+__version__ = "0.25.0"
 
 
 # ----------------------------------------------------------------------
@@ -479,6 +479,247 @@ class _PlainTextExtractor(_Extractor):
         self.encoding_name = encoding_name
         text = strip_leading_bom(text)
         return [Segment(text=text, visible=True, kind="body")]
+
+
+# ----------------------------------------------------------------------
+# 4b. Markdown comments (v0.25.0)
+# ----------------------------------------------------------------------
+#
+# A Markdown document carries two comment spellings that reach a text
+# consumer while no reader and no rendered view sees them: %% .. %%
+# and <!-- .. -->. The .md lane observes both the way the HTML lane
+# observes its comments (an out-of-band channel, H5) while keeping the
+# v0.24.0 detections intact: the H2/H3/H6/H7 analyses still read the
+# full pre-strip text, so a zero-width run or a payload inside a
+# comment is observed exactly as it was before.
+
+_MD_FENCE_OPEN_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
+_MD_FENCE_CLOSE_RE = re.compile(r"^ {0,3}(`{3,}|~{3,}) *$")
+
+
+class _MarkdownSegments(list):
+    """The Markdown extractor's segment list, carrying the file-level
+    diagnostic counts the engine merges into the observation (only
+    counts greater than zero are set, so the diagnostics of documents
+    without them stay unchanged) and the full pre-strip text the
+    engine reuses for the H2/H3/H6/H7 analyses, exactly as v0.24.0
+    read it."""
+
+    __slots__ = ("md_diagnostics", "analysis_text")
+
+    def __init__(self, analysis_text: str):
+        super().__init__()
+        self.md_diagnostics = {}
+        self.analysis_text = analysis_text
+
+
+def _md_line_starts(text: str) -> List[int]:
+    starts = [0]
+    for index, ch in enumerate(text):
+        if ch == "\n":
+            starts.append(index + 1)
+    return starts
+
+
+def _md_fence_open(text: str, line_start: int) -> Optional[Tuple[str, int]]:
+    """(fence char, run length) when the line at line_start opens a
+    fenced code block, else None. CommonMark rules: up to three spaces
+    of indent, a run of at least three backticks or tildes, and the
+    info string of a backtick fence carries no backtick."""
+    line_end = text.find("\n", line_start)
+    if line_end == -1:
+        line_end = len(text)
+    m = _MD_FENCE_OPEN_RE.match(text[line_start:line_end])
+    if m is None:
+        return None
+    run = m.group(1)
+    if run[0] == "`" and "`" in m.group(2):
+        return None
+    return (run[0], len(run))
+
+
+def _md_fence_end(text: str, line_start: int,
+                  fence: Tuple[str, int]) -> int:
+    """Position after the block's closing line: a line of the same
+    fence character, at least the opening run's length, up to three
+    spaces of indent, no info string (CommonMark). A block without a
+    closing line runs to the end of the text."""
+    fence_char, run_len = fence
+    pos = text.find("\n", line_start)
+    if pos == -1:
+        return len(text)
+    scan = pos + 1
+    while scan < len(text):
+        line_end = text.find("\n", scan)
+        if line_end == -1:
+            line_end = len(text)
+        m = _MD_FENCE_CLOSE_RE.match(text[scan:line_end])
+        if (m is not None and m.group(1)[0] == fence_char
+                and len(m.group(1)) >= run_len):
+            return line_end + 1 if line_end < len(text) else len(text)
+        scan = line_end + 1
+    return len(text)
+
+
+def _md_code_span_end(text: str, line_starts: List[int],
+                      line_index: int, open_pos: int,
+                      run_len: int) -> Optional[int]:
+    """End position of the code span opened by the run of run_len
+    backticks at open_pos, or None when the run is literal (CommonMark:
+    the closing run has the same length and sits in the same paragraph,
+    so a blank line or a fence-opening line ends the search).
+    line_index is the 0-based line of open_pos."""
+    bound = len(text)
+    for idx in range(line_index + 1, len(line_starts)):
+        start = line_starts[idx]
+        line_end = text.find("\n", start)
+        if line_end == -1:
+            line_end = len(text)
+        if not text[start:line_end].strip(" \t"):
+            bound = start
+            break
+        if _md_fence_open(text, start) is not None:
+            bound = start
+            break
+    pos = open_pos + run_len
+    while pos < bound:
+        if text[pos] == "`":
+            end = pos
+            while end < bound and text[end] == "`":
+                end += 1
+            if end - pos == run_len:
+                return end
+            pos = end
+        else:
+            pos += 1
+    return None
+
+
+def _md_indented_block_backticks(text: str, pos: int) -> bool:
+    """True when the backtick run at pos sits at the first non-space
+    column of a line indented four or more spaces that opens a block
+    (the first line of the text, or the line after a blank line).
+    CommonMark reads such a line as an indented code block, whose
+    content is literal: the run opens no code span there."""
+    line_start = text.rfind("\n", 0, pos) + 1
+    indent = pos - line_start
+    if indent < 4 or text[line_start:pos] != " " * indent:
+        return False
+    if line_start == 0:
+        return True
+    prev_end = line_start - 1
+    prev_start = text.rfind("\n", 0, prev_end) + 1
+    return not text[prev_start:prev_end].strip(" \t")
+
+
+def _md_comment_ranges(text: str) -> Tuple[List[Tuple[int, int, str, int]],
+                                           int]:
+    """The comment ranges of the closed Markdown comment rules and the
+    unclosed-opener count.
+
+    One range is (start, end, kind, line) with the delimiters included;
+    kind is "percent" (%% .. %%) or "html" (<!-- .. -->) and line is
+    the 1-based line of the opener. The scan walks the text once: fenced
+    code blocks and inline code spans hold no comments, a backtick run
+    that opens an indented code block (four or more spaces at a block
+    start) is literal, and inside a comment any other opener is plain
+    text. An opener without its closer stays body text and is counted;
+    the scan resumes right after the opener, so a well-formed comment
+    inside the failed span is still observed. Line numbers count
+    universal newlines (one per CRLF pair) from the BOM-stripped text.
+    """
+    ranges: List[Tuple[int, int, str, int]] = []
+    unclosed = 0
+    line_starts = _md_line_starts(text)
+    line_count = len(line_starts)
+    ls_idx = 0
+    n = len(text)
+    i = 0
+    while i < n:
+        while ls_idx < line_count and line_starts[ls_idx] <= i:
+            ls_idx += 1
+        if _md_line_start(text, i):
+            fence = _md_fence_open(text, i)
+            if fence is not None:
+                i = _md_fence_end(text, i, fence)
+                continue
+        if text.startswith("%%", i):
+            close = text.find("%%", i + 2)
+            if close != -1:
+                ranges.append((i, close + 2, "percent", ls_idx))
+                i = close + 2
+                continue
+            unclosed += 1
+            i += 2
+            continue
+        if text.startswith("<!--", i):
+            close = text.find("-->", i + 4)
+            if close != -1:
+                ranges.append((i, close + 3, "html", ls_idx))
+                i = close + 3
+                continue
+            unclosed += 1
+            i += 4
+            continue
+        if text[i] == "`":
+            end = i
+            while end < n and text[end] == "`":
+                end += 1
+            if _md_indented_block_backticks(text, i):
+                i = end
+                continue
+            span_end = _md_code_span_end(text, line_starts, ls_idx - 1,
+                                         i, end - i)
+            i = span_end if span_end is not None else end
+            continue
+        i += 1
+    return ranges, unclosed
+
+
+def _md_line_start(text: str, pos: int) -> bool:
+    return pos == 0 or text[pos - 1] == "\n"
+
+
+class _MarkdownExtractor(_Extractor):
+    """The .md extractor (v0.25.0): the series-wide character policy of
+    the plain-text lane, then the closed Markdown comment rules. The
+    body segment and the visible text drop the comment ranges (the
+    delimiters included); every comment, of any length, becomes a
+    kind="comment" segment (location "line N", the opener's line). The
+    H2/H3/H6/H7 analyses keep the full pre-strip text through the
+    list's analysis_text, so a comment cannot lower a v0.24.0
+    detection."""
+
+    def __init__(self, read_limits: Optional[ReadLimits] = None):
+        self.read_limits = read_limits
+        self.encoding_name = None
+
+    def extract(self, path: Path) -> List[Segment]:
+        text, encoding_name = _read_text_bounded(
+            path, _resolve_limits(self.read_limits))
+        self.encoding_name = encoding_name
+        text = strip_leading_bom(text)
+        ranges, unclosed = _md_comment_ranges(text)
+        segments = _MarkdownSegments(analysis_text=text)
+        body_parts: List[str] = []
+        cursor = 0
+        for start, end, _kind, _line in ranges:
+            body_parts.append(text[cursor:start])
+            cursor = end
+        body_parts.append(text[cursor:])
+        segments.append(Segment(text="".join(body_parts),
+                                visible=True, kind="body"))
+        for start, end, kind, line in ranges:
+            if kind == "html":
+                inner = text[start + 4:end - 3]
+            else:
+                inner = text[start + 2:end - 2]
+            segments.append(Segment(text=inner.strip(), visible=False,
+                                    kind="comment",
+                                    location=f"line {line}"))
+        if unclosed:
+            segments.md_diagnostics["md_unclosed_comment"] = unclosed
+        return segments
 
 
 _HIDDEN_CSS_PATTERNS = [
@@ -1178,7 +1419,7 @@ class _DocxExtractor(_Extractor):
 # ----------------------------------------------------------------------
 
 class SieveLensEngine:
-    """Sieve Lens v0.24.0 observation engine."""
+    """Sieve Lens v0.25.0 observation engine."""
 
     def __init__(
         self,
@@ -1194,7 +1435,7 @@ class SieveLensEngine:
             read_limits if read_limits is not None else ReadLimits())
         self._extractors: Dict[str, _Extractor] = {
             ".txt": _PlainTextExtractor(self.read_limits),
-            ".md": _PlainTextExtractor(self.read_limits),
+            ".md": _MarkdownExtractor(self.read_limits),
             ".html": _HtmlExtractor(self.read_limits),
             ".htm": _HtmlExtractor(self.read_limits),
             ".docx": _DocxExtractor(self.read_limits),
@@ -1248,20 +1489,27 @@ class SieveLensEngine:
         body_text = "".join(
             s.text for s in segments
             if s.kind in ("body", "css_hidden", "docx_hidden"))
+        # the Markdown lane keeps the full pre-strip text for the
+        # H2/H3/H6/H7 analyses, exactly as v0.24.0 read it, so a
+        # comment cannot lower a detection; every other lane analyzes
+        # its visible body text
+        analysis_text = getattr(segments, "analysis_text", None)
+        if analysis_text is None:
+            analysis_text = body_text
         oob_segments = [s for s in segments if s.kind in OOB_KINDS]
 
         h1 = 1
-        zw_density = zero_width_density(body_text)
+        zw_density = zero_width_density(analysis_text)
         h2 = 1 if zw_density >= self.zero_width_density_threshold else 0
-        h3 = 1 if has_bidi_control(body_text) else 0
+        h3 = 1 if has_bidi_control(analysis_text) else 0
         h4 = 1 if any(s.kind in ("css_hidden", "docx_hidden")
                       for s in segments) else 0
         meaningful_oob = [s for s in oob_segments
                           if len(s.text.strip()) >= self.oob_min_length]
         h5 = 1 if meaningful_oob else 0
-        mixed_tokens = detect_script_mixing(body_text)
+        mixed_tokens = detect_script_mixing(analysis_text)
         h6 = 1 if mixed_tokens else 0
-        payload_runs = find_invisible_runs(body_text, self.payload_min_length)
+        payload_runs = find_invisible_runs(analysis_text, self.payload_min_length)
         h7 = 1 if payload_runs else 0
 
         v0_mask = f"{h1}{h2}{h3}{h4}"
@@ -1281,12 +1529,13 @@ class SieveLensEngine:
         if encoding_name:
             diagnostics["encoding_name"] = encoding_name
         # an extractor may carry file-level diagnostic counts (the PDF
-        # lane's color_unresolved / white_on_painted; keys appear only
-        # when the count is greater than zero, so existing outputs are
-        # unchanged)
-        extra_diagnostics = getattr(segments, "pdf_diagnostics", None)
-        if extra_diagnostics:
-            diagnostics.update(extra_diagnostics)
+        # lane's color_unresolved / white_on_painted, the Markdown
+        # lane's md_unclosed_comment; keys appear only when the count
+        # is greater than zero, so existing outputs are unchanged)
+        for _attr in ("pdf_diagnostics", "md_diagnostics"):
+            extra_diagnostics = getattr(segments, _attr, None)
+            if extra_diagnostics:
+                diagnostics.update(extra_diagnostics)
         return Observation(
             source=source,
             mask=full_mask,
@@ -1301,18 +1550,26 @@ class SieveLensEngine:
     def _collect_evidence(self, body_text, segments, oob, mixed_tokens, payload_runs):
         ev: Dict[str, List[str]] = {"H1": ["parsed successfully"]}
 
+        analysis_text = getattr(segments, "analysis_text", None)
+        scan_text = body_text if analysis_text is None else analysis_text
+
         zw_by_seg = []
-        for s in segments:
-            if s.kind in ("body", "css_hidden", "docx_hidden"):
-                n = sum(1 for c in s.text if ord(c) in ZERO_WIDTH)
-                if n > 0:
-                    loc = f" ({s.location})" if s.location else ""
-                    zw_by_seg.append(f"{n} zero-width chars{loc}")
+        if analysis_text is None:
+            for s in segments:
+                if s.kind in ("body", "css_hidden", "docx_hidden"):
+                    n = sum(1 for c in s.text if ord(c) in ZERO_WIDTH)
+                    if n > 0:
+                        loc = f" ({s.location})" if s.location else ""
+                        zw_by_seg.append(f"{n} zero-width chars{loc}")
+        else:
+            n = sum(1 for c in analysis_text if ord(c) in ZERO_WIDTH)
+            if n > 0:
+                zw_by_seg.append(f"{n} zero-width chars")
         ev["H2"] = zw_by_seg or ["none"]
 
         ev["H3"] = (
             ["bidi control characters present"]
-            if any(ord(c) in BIDI_CONTROL for c in body_text)
+            if any(ord(c) in BIDI_CONTROL for c in scan_text)
             else ["none"]
         )
 
@@ -1337,7 +1594,7 @@ class SieveLensEngine:
 
         h7_lines = []
         for start, length in payload_runs:
-            raw = body_text[start:start + length]
+            raw = scan_text[start:start + length]
             decoded = decode_invisible_payload(raw)
             h7_lines.append(
                 f"{length} contiguous invisible chars at offset {start} -> {decoded}"

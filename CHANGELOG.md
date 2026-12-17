@@ -1,5 +1,33 @@
 # Changelog
 
+## [0.25.0] - 2026-12-16
+
+### Added
+- Markdown comments join the out-of-band channel (H5): the `%% ... %%`
+  and `<!-- ... -->` blocks of a `.md` document become `comment`
+  segments, each with the line of its opener, the way HTML comments
+  are observed.
+- Fenced code blocks and inline code spans (CommonMark) hold no
+  comments; a comment opener without its closer stays body text and
+  is counted in the new `md_unclosed_comment` diagnostic, whose key
+  appears only when the count is greater than zero.
+- Every comment becomes a segment regardless of its length; the H5
+  minimum length (10 characters) still decides the evidence.
+
+### Changed
+- The `.md` body segment and the visible text drop the comment ranges
+  (delimiters included), while the H2/H3/H6/H7 analyses keep reading
+  the full text, so no detection of v0.24.0 is lowered. `.txt`,
+  `.html`, `.docx` and PDF outputs are unchanged.
+
+### Fixed
+- The PDF extras pin `pypdf` below 7.2.0: 7.2.0 changed the text
+  extraction so the last line of a page whose hidden show operations
+  are filtered loses its trailing newline, which shifts the pinned
+  0.22.0 visible text of the two hidden-line samples. The pin keeps
+  the observation of every supported format byte-identical across the
+  supported band (4.0 to 7.1.1).
+
 ## [0.24.0] - 2026-11-24
 
 ### Added

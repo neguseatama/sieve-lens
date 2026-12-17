@@ -52,6 +52,11 @@ All seven are **deterministic** and **independent**.
 Each format is handled by a dedicated `_Extractor` subclass:
 
 - `_PlainTextExtractor` — reads bytes, strips leading BOM, returns single segment
+- `_MarkdownExtractor` — reads with the plain-text policy, then removes
+  the `%% ... %%` and `<!-- ... -->` comment ranges from the body and
+  reports every comment as a `comment` segment with the opener's line
+  (fenced code blocks and inline code spans hold no comments; the
+  H2/H3/H6/H7 analyses keep the full pre-strip text)
 - `_HtmlExtractor` — uses `html.parser.HTMLParser`, tracks hidden-state stack,
   captures comments and hidden attributes
 - `_DocxExtractor` — uses `zipfile` + `xml.etree.ElementTree` to read
@@ -233,6 +238,12 @@ levels. `Tz` (horizontal scaling) is deliberately not applied to `Td`
 offsets: pypdf 4.0.0 and 6.6.0 both measure `Td` offsets unscaled, and
 the visible side is pypdf's own machinery, so the origin formula
 follows that measured behavior.
+
+The PDF extras pin `pypdf` below 7.2.0: from 7.2.0 the extraction of
+a page whose hidden show operations are filtered loses the trailing
+newline of its last line, and the visible side is pypdf's own
+machinery, so the supported band is part of the measured behavior;
+lifting the band needs a re-capture and a release note.
 
 The label cleaning (printable characters only, whitespace runs
 collapsed, capped at 40 characters) covers every PDF-authored name the

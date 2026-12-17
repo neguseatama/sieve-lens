@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "sieve-lens"
-version = "0.24.0"
+version = "0.25.0"
 description = "Invisible Prompt Observation Engine (Zero-Dependency, Deterministic)"
 readme = "README.md"
 authors = [
@@ -42,15 +42,15 @@ include = ["sieve_lens_ext*"]
 sieve_lens_ext = ["chartable_v1.json"]
 
 [project.optional-dependencies]
-pdf = ["pypdf>=4.0"]
-pdf-images = ["pypdf>=4.0", "Pillow>=10.0", "pytesseract>=0.3.10"]
+pdf = ["pypdf>=4.0,<7.2"]
+pdf-images = ["pypdf>=4.0,<7.2", "Pillow>=10.0", "pytesseract>=0.3.10"]
 ocr = ["Pillow>=10.0", "pytesseract>=0.3.10"]
 html-css = ["tinycss2>=1.1"]
 html-css-full = ["tinycss2>=1.1", "cssselect2>=0.7"]
 dashboard = ["Jinja2>=3.0", "Plotly>=5.0"]
 pdf-report = ["weasyprint>=60.0", "Jinja2>=3.0", "Plotly>=5.0", "kaleido>=0.2"]
 all = [
-    "pypdf>=4.0",
+    "pypdf>=4.0,<7.2",
     "Pillow>=10.0",
     "pytesseract>=0.3.10",
     "tinycss2>=1.1",

@@ -62,7 +62,9 @@ v
 
 ### H5: Out-of-Band Channel
 
-- **Sources**: HTML comments, DOCX comments, DOCX core properties (`dc:subject`,
+- **Sources**: HTML comments, Markdown comments (`.md`: `%% ... %%` and
+  `<!-- ... -->`; fenced code blocks and inline code spans hold none),
+  DOCX comments, DOCX core properties (`dc:subject`,
   `dc:description`, `cp:keywords`), HTML `alt` / `title` / `aria-label`.
 - **Minimum length**: 10 characters (to avoid flagging short author names).
 - **Rule**: H5 = 1 if any out-of-band segment meets the minimum length.
