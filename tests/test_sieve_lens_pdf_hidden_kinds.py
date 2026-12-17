@@ -973,8 +973,9 @@ class TestHiddenKindsLN2Full(unittest.TestCase):
         self.assertEqual(sieve_lens.__version__, "0.25.0")
         pyproject = (_ROOT / "pyproject.toml").read_text(encoding="utf-8")
         self.assertIn('version = "0.25.0"', pyproject)
-        # the pypdf floor and the dependency set are unchanged
-        self.assertIn('pdf = ["pypdf>=4.0"]', pyproject)
+        # the pypdf band (floor 4.0, ceiling 7.2) and the dependency
+        # set are unchanged apart from the ceiling
+        self.assertIn('pdf = ["pypdf>=4.0,<7.2"]', pyproject)
         self.assertIn("dependencies = []", pyproject)
         for name in ("README.md", "README.ja.md"):
             text = (_ROOT / name).read_text(encoding="utf-8")

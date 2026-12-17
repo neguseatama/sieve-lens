@@ -20,6 +20,14 @@
   the full text, so no detection of v0.24.0 is lowered. `.txt`,
   `.html`, `.docx` and PDF outputs are unchanged.
 
+### Fixed
+- The PDF extras pin `pypdf` below 7.2.0: 7.2.0 changed the text
+  extraction so the last line of a page whose hidden show operations
+  are filtered loses its trailing newline, which shifts the pinned
+  0.22.0 visible text of the two hidden-line samples. The pin keeps
+  the observation of every supported format byte-identical across the
+  supported band (4.0 to 7.1.1).
+
 ## [0.24.0] - 2026-11-24
 
 ### Added

@@ -327,6 +327,13 @@ import test_sieve_lens_pdf as _base_samples  # noqa: E402  (0.22.0 builders)
 # visible body texts marked in the design request as the fix itself:
 # the samples whose page carries hidden show operations lose exactly
 # the hidden line from their visible body (LN-T01's own subject).
+#
+# pypdf is pinned below 7.2.0 in the packaging extras: 7.2.0 changed
+# the extraction so the last line of a page whose hidden show
+# operations are filtered loses its trailing newline, which shifts the
+# two body texts of the hidden-line samples. The pin keeps the
+# captured text byte-identical across the supported band (4.0 to
+# 7.1.1); lifting the band needs a re-capture and a release note.
 MOLD_0220 = json.loads(r"""
 {
  "annotation": {
@@ -1168,8 +1175,9 @@ class TestVisibleTextLNTFull(unittest.TestCase):
         self.assertEqual(sieve_lens.__version__, "0.25.0")
         pyproject = (_ROOT / "pyproject.toml").read_text(encoding="utf-8")
         self.assertIn('version = "0.25.0"', pyproject)
-        # the pypdf floor and the dependency set are unchanged
-        self.assertIn('pdf = ["pypdf>=4.0"]', pyproject)
+        # the pypdf band (floor 4.0, ceiling 7.2) and the dependency
+        # set are unchanged apart from the ceiling
+        self.assertIn('pdf = ["pypdf>=4.0,<7.2"]', pyproject)
         self.assertIn("dependencies = []", pyproject)
         for name in ("README.md", "README.ja.md"):
             text = (_ROOT / name).read_text(encoding="utf-8")

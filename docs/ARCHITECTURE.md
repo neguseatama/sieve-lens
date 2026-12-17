@@ -239,6 +239,12 @@ offsets: pypdf 4.0.0 and 6.6.0 both measure `Td` offsets unscaled, and
 the visible side is pypdf's own machinery, so the origin formula
 follows that measured behavior.
 
+The PDF extras pin `pypdf` below 7.2.0: from 7.2.0 the extraction of
+a page whose hidden show operations are filtered loses the trailing
+newline of its last line, and the visible side is pypdf's own
+machinery, so the supported band is part of the measured behavior;
+lifting the band needs a re-capture and a release note.
+
 The label cleaning (printable characters only, whitespace runs
 collapsed, capped at 40 characters) covers every PDF-authored name the
 locations carry: the layer names, the form names and the metadata
