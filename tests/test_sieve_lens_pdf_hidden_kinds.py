@@ -970,20 +970,20 @@ class TestHiddenKindsLN2Full(unittest.TestCase):
 
     def test_ln2t15_version_pins_and_dependency_floor(self):
         import sieve_lens
-        self.assertEqual(sieve_lens.__version__, "0.25.0")
+        self.assertEqual(sieve_lens.__version__, "0.26.0")
         pyproject = (_ROOT / "pyproject.toml").read_text(encoding="utf-8")
-        self.assertIn('version = "0.25.0"', pyproject)
+        self.assertIn('version = "0.26.0"', pyproject)
         # the pypdf band (floor 4.0, ceiling 7.2) and the dependency
         # set are unchanged apart from the ceiling
         self.assertIn('pdf = ["pypdf>=4.0,<7.2"]', pyproject)
         self.assertIn("dependencies = []", pyproject)
         for name in ("README.md", "README.ja.md"):
             text = (_ROOT / name).read_text(encoding="utf-8")
-            self.assertIn("# Sieve Lens v0.25.0", text)
+            self.assertIn("# Sieve Lens v0.26.0", text)
         changelog = (_ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
         self.assertTrue(changelog.startswith(
-            "# Changelog\n\n## [0.25.0]"),
-            "CHANGELOG must start with the [0.25.0] section")
+            "# Changelog\n\n## [0.26.0]"),
+            "CHANGELOG must start with the [0.26.0] section")
 
     # --- LN2-T17 --------------------------------------------------------
 
@@ -993,7 +993,8 @@ class TestHiddenKindsLN2Full(unittest.TestCase):
         self.assertEqual(sieve_lens.CONCEALMENT_REASONS,
                          ("vanish", "low_contrast", "tiny_font",
                           "tracked_deletion"))
-        self.assertEqual(len(sieve_lens.REFUSAL_CODES), 13)
+        # v0.26.0: the expansion-ratio trip joins the refusal set
+        self.assertEqual(len(sieve_lens.REFUSAL_CODES), 14)
         self.assertEqual(sieve_lens.STRIP_KINDS,
                          ("zero_width_space", "word_joiner",
                           "bom_mid_text", "bidi_control", "tag_chars"))
@@ -2118,7 +2119,8 @@ class TestHiddenKindsLN3Full(unittest.TestCase):
         for word in ("transparent", "clipped", "same_color"):
             self.assertIn(word, PDF_HIDDEN_HOWS)
         self.assertEqual(len(CONCEALMENT_REASONS), 4)
-        self.assertEqual(len(REFUSAL_CODES), 13)
+        # v0.26.0: the expansion-ratio trip joins the refusal set
+        self.assertEqual(len(REFUSAL_CODES), 14)
         self.assertEqual(len(STRIP_KINDS), 5)
 
     # --- LN3-T11 --------------------------------------------------------

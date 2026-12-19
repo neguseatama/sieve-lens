@@ -502,13 +502,15 @@ class TestLNT06NoExtraDiagnostics(Lens022Base):
                 self.assertEqual(list(obs.diagnostics.keys()),
                                  _DIAGNOSTIC_KEYS_V0212)
 
-    def test_refusal_codes_still_13(self):
+    def test_refusal_codes_still_closed(self):
+        # v0.26.0: the expansion-ratio trip joins; the count is 14
         self.assertEqual(REFUSAL_CODES, frozenset({
             "not_regular_file", "file_too_large", "too_many_entries",
             "part_too_large", "total_too_large", "too_many_elements",
             "doctype_not_allowed", "unsupported_encoding",
             "duplicate_part", "encrypted", "malformed_xml",
-            "main_part_missing", "unsupported_namespace"}))
+            "main_part_missing", "expansion_ratio_exceeded",
+            "unsupported_namespace"}))
 
     def test_utf16_32_boms_report_unsupported_encoding(self):
         for name, data in (("u16le.txt", _C_UTF16LE_BOM),
@@ -583,16 +585,16 @@ class TestLNT08FrozenUnchanged(unittest.TestCase):
 class TestLNT09Version0250(unittest.TestCase):
     REPO = REPO_ROOT
 
-    def test_version_is_0250_everywhere(self):
-        self.assertEqual(__version__, "0.25.0")
+    def test_version_is_0260_everywhere(self):
+        self.assertEqual(__version__, "0.26.0")
         pyproject = (self.REPO / "pyproject.toml").read_text(encoding="utf-8")
-        self.assertIn('version = "0.25.0"', pyproject)
+        self.assertIn('version = "0.26.0"', pyproject)
         changelog = (self.REPO / "CHANGELOG.md").read_text(encoding="utf-8")
-        self.assertIn("## [0.25.0]", changelog)
+        self.assertIn("## [0.26.0]", changelog)
         for name in ("README.md", "README.ja.md"):
             with self.subTest(readme=name):
                 text = (self.REPO / name).read_text(encoding="utf-8")
-                self.assertIn("# Sieve Lens v0.25.0", text)
+                self.assertIn("# Sieve Lens v0.26.0", text)
 
 
 if __name__ == "__main__":

@@ -67,10 +67,41 @@ Each format is handled by a dedicated `_Extractor` subclass:
   memoized) and emits concealed runs as `docx_hidden` segments
   (`visible=False`), which feed H4 alongside the HTML `css_hidden`
   segments; the visible text keeps the v0.19 segment shape for
-  non-concealed documents.
+  non-concealed documents.  Since v0.26.0 it also reports, in the
+  evidence's `office` rows, the paragraphs its comments anchor to
+  (`docx_comment`), the tracked-change insertions (`docx_insertion`),
+  the field codes (`docx_field`, the field's own type word only) and
+  the presence of the author / last-modifier / company properties
+  (`docx_property`)
+- `_XlsxExtractor` (v0.26.0) — reads `xl/workbook.xml` and the sheet
+  parts their relationships name: the hidden sheets (`hidden` /
+  `veryHidden`), the hidden rows and columns, the sheet comments and
+  the defined names, plus the property presence.  The positions are
+  the sheet serial numbers; a sheet name, a cell value or a comment
+  text never rides a row (the texts ride sha256 prefixes)
+- `_PptxExtractor` (v0.26.0) — reads `ppt/presentation.xml` and the
+  slide parts the slide list names: the hidden slides (`show="0"`),
+  the shapes parked entirely outside the slide's rectangle, the
+  presenter notes and the slide comments, plus the property presence.
+  The positions are the slide serial numbers; the note and comment
+  texts ride sha256 prefixes only
 
 The extractor does **not** interpret content. It only separates body text from
 out-of-band channels.
+
+### The office evidence rows (v0.26.0)
+
+The Office lanes report hidden *structure*: the kind words of the
+closed set `OFFICE_EVIDENCE_KINDS` (read them from the module — the
+Tray and the MCP copy nothing), the position (the docx paragraph, the
+xlsx sheet or the pptx slide serial number — a name or a value counts
+as body text and never rides a row), the format's own state words
+(`hidden`, `veryHidden`) and the counts.  A row's grammar is
+`{position}: {kind word}: {detail}`; the rows live in the evidence
+under the `office` key, only when at least one row exists, and the
+per-kind counts ride the diagnostics under the kind words themselves.
+No judgment rides along: the H bits and the mask stay exactly what
+the v0.25.0 analyses computed.
 
 ---
 

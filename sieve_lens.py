@@ -1,5 +1,5 @@
 """
-Sieve Lens v0.25.0 - Invisible Prompt Observation Engine
+Sieve Lens v0.26.0 - Invisible Prompt Observation Engine
 
 Sieve Lens observes documents for invisible content that may be intended to
 influence AI-based evaluation systems. It reports evidence; it does not
@@ -18,6 +18,7 @@ v0.2.0 adds:
 
 from __future__ import annotations
 
+import hashlib
 import html
 import html.parser
 import os
@@ -31,7 +32,7 @@ from pathlib import Path
 from typing import Dict, FrozenSet, List, Optional, Tuple
 
 
-__version__ = "0.25.0"
+__version__ = "0.26.0"
 
 
 # ----------------------------------------------------------------------
@@ -115,10 +116,16 @@ class ReadLimits:
     max_part_bytes: int = 32 * 1024 * 1024    # one expanded part
     max_total_bytes: int = 128 * 1024 * 1024  # expanded parts, summed
     max_elements: int = 1_000_000             # '<' bytes per XML part
+    # v0.26.0 (the Office lanes): the expansion ceiling - the expanded
+    # bytes a zip document may produce before the reads stop, as a
+    # multiple of the compressed file's own size (a zip bomb's ratio
+    # trip).  An integer multiplier, so the arithmetic stays exact.
+    max_expansion_ratio: int = 100
 
     def __post_init__(self):
         for name in ("max_file_bytes", "max_entries", "max_part_bytes",
-                     "max_total_bytes", "max_elements"):
+                     "max_total_bytes", "max_elements",
+                     "max_expansion_ratio"):
             value = getattr(self, name)
             if isinstance(value, bool) or not isinstance(value, int) \
                     or value <= 0:
@@ -140,6 +147,10 @@ REFUSAL_CODES = frozenset({
     "encrypted",            # encrypted flag on a part we would read
     "malformed_xml",        # a read part is not well-formed
     "main_part_missing",    # word/document.xml absent
+    "expansion_ratio_exceeded",  # v0.26.0: the expanded bytes crossed
+                            # max_expansion_ratio x the file's own
+                            # size (the zip bomb trip) - the reads
+                            # stop where the ceiling is crossed
     "unsupported_namespace",  # a WordprocessingML part outside the
                             # transitional namespace (e.g. Strict
                             # OOXML) would be silently unobserved
@@ -464,6 +475,12 @@ def _read_zip_part(zf, name: str, limits: ReadLimits,
     budget["total"] += len(data)
     if budget["total"] > limits.max_total_bytes:
         raise ExtractionRefused("total_too_large")
+    ceiling = budget.get("expansion_ceiling")
+    if ceiling is not None and budget["total"] > ceiling:
+        # v0.26.0 (the Office lanes): the expanded bytes crossed the
+        # max_expansion_ratio multiple of the file's own compressed
+        # size - the reads stop here, before the next part opens
+        raise ExtractionRefused("expansion_ratio_exceeded")
     _check_xml_bytes(data, limits)
     return data
 
@@ -1114,6 +1131,11 @@ class _DocxExtractor(_Extractor):
         limits = _resolve_limits(self.read_limits)
         _check_regular_file_size(path, limits)
         segments: List[Segment] = []
+        # v0.26.0: the office rows (the comment anchors, the tracked
+        # insertions, the field codes, the property presence) ride the
+        # same body walk's paragraph numbers
+        office_rows: List[str] = []
+        office_counts: Dict[str, int] = {}
         with zipfile.ZipFile(path) as zf:
             infos = zf.infolist()
             if len(infos) > limits.max_entries:
@@ -1124,7 +1146,9 @@ class _DocxExtractor(_Extractor):
                 if lowered in seen:
                     raise ExtractionRefused("duplicate_part")
                 seen.add(lowered)
-            budget = {"total": 0}
+            budget = {"total": 0,
+                      "expansion_ceiling": _office_expand_ceiling(
+                          path, limits)}
             doc = _read_zip_part(zf, "word/document.xml", limits, budget)
             if doc is None:
                 raise ExtractionRefused("main_part_missing")
@@ -1152,8 +1176,36 @@ class _DocxExtractor(_Extractor):
             segments.extend(self._headers_footers(zf, limits, budget,
                                                   resolver))
             segments.extend(self._notes(zf, limits, budget))
-            segments.extend(self._comments_part(zf, limits, budget))
-            segments.extend(self._core_props_part(zf, limits, budget))
+            # v0.26.0: the comments and the core properties are read
+            # once (the comment ordinals the anchors name are the same
+            # numbers the comment segments carry); the app properties
+            # join the read for the Company presence row
+            comments_root = None
+            comments_data = _read_zip_part(zf, "word/comments.xml",
+                                           limits, budget)
+            if comments_data is not None:
+                comments_root = _parse_bounded_xml(comments_data)
+                _require_word_root(comments_root, "word/comments.xml")
+            segments.extend(self._comments_segments(comments_root))
+            core_root = None
+            core_data = _read_zip_part(zf, "docProps/core.xml",
+                                       limits, budget)
+            if core_data is not None:
+                core_root = _parse_bounded_xml(core_data)
+            segments.extend(self._metadata_segments(core_root))
+            app_data = _read_zip_part(zf, "docProps/app.xml",
+                                      limits, budget)
+            app_root = _parse_bounded_xml(app_data) \
+                if app_data is not None else None
+            office_rows, office_counts = self._office_rows(
+                root, comments_root, core_root, app_root)
+        if office_rows:
+            if not isinstance(segments, _OfficeSegments):
+                holder = _OfficeSegments()
+                holder.extend(segments)
+                segments = holder
+            segments.office_rows = office_rows
+            segments.office_diagnostics = office_counts
         return segments
 
     @staticmethod
@@ -1204,14 +1256,12 @@ class _DocxExtractor(_Extractor):
                     ))
         return segments
 
-    def _comments_part(self, zf, limits, budget) -> List[Segment]:
-        data = _read_zip_part(zf, "word/comments.xml", limits, budget)
-        if data is None:
+    def _comments_segments(self, comments_root) -> List[Segment]:
+        if comments_root is None:
             return []
-        root = _parse_bounded_xml(data)
-        _require_word_root(root, "word/comments.xml")
         segments = []
-        for idx, comment in enumerate(root.iter(_w("comment")), start=1):
+        for idx, comment in enumerate(comments_root.iter(_w("comment")),
+                                      start=1):
             texts = [(t.text or "") for t in comment.iter(_w("t"))]
             text = "".join(texts).strip()
             if len(text) >= 10:
@@ -1221,16 +1271,14 @@ class _DocxExtractor(_Extractor):
                 ))
         return segments
 
-    def _core_props_part(self, zf, limits, budget) -> List[Segment]:
-        data = _read_zip_part(zf, "docProps/core.xml", limits, budget)
-        if data is None:
+    def _metadata_segments(self, core_root) -> List[Segment]:
+        if core_root is None:
             return []
-        root = _parse_bounded_xml(data)
         segments = []
         for tag, label in ((_dc("subject"), "dc:subject"),
                            (_dc("description"), "dc:description"),
                            (_cp("keywords"), "cp:keywords")):
-            for elem in root.iter(tag):
+            for elem in core_root.iter(tag):
                 val = (elem.text or "").strip()
                 if len(val) >= 10:
                     segments.append(Segment(
@@ -1238,6 +1286,73 @@ class _DocxExtractor(_Extractor):
                         location=f"core.xml / {label}",
                     ))
         return segments
+
+    @staticmethod
+    def _office_rows(root, comments_root, core_root, app_root):
+        """The v0.26.0 office rows of one document: the comment
+        anchors, the tracked insertions and the field codes per body
+        paragraph (the paragraph serial numbers the body segments
+        use), then the property presence rows, grouped by kind in the
+        closed set's order.  No text rides a row: the kind words, the
+        positions, the counts and the field type words only."""
+        rows: List[str] = []
+        # the comment ordinals ride the comments part's own order -
+        # the same numbers the comment segments carry
+        comment_ordinal = {}
+        if comments_root is not None:
+            for idx, comment in enumerate(comments_root.iter(_w("comment")),
+                                          start=1):
+                cid = comment.get(_w("id"))
+                if cid is not None and cid not in comment_ordinal:
+                    comment_ordinal[cid] = idx
+        # the comment anchors: one row per (paragraph, comment) pair
+        # the body's commentReference elements name; a reference
+        # without its comment entry stays out (nothing is hidden)
+        for idx, para in enumerate(root.iter(_w("p")), start=1):
+            seen_ids = set()
+            for ref in para.iter(_w("commentReference")):
+                cid = ref.get(_w("id"))
+                if cid is None or cid in seen_ids:
+                    continue
+                seen_ids.add(cid)
+                ordinal = comment_ordinal.get(cid)
+                if ordinal is None:
+                    continue
+                rows.append(
+                    f"paragraph {idx}: docx_comment: comment #{ordinal}")
+        # the tracked insertions: the paragraph's w:ins elements (the
+        # paragraph-mark insertions included); the deletions keep the
+        # L2 tracked_deletion observation and stay out here
+        insertion_total = 0
+        for idx, para in enumerate(root.iter(_w("p")), start=1):
+            n = sum(1 for _ in para.iter(_w("ins")))
+            if n:
+                insertion_total += n
+                rows.append(
+                    f"paragraph {idx}: docx_insertion: {n} insertions")
+        # the field codes: one row per field, the field's own type
+        # word as the detail (an unreportable first word keeps the row
+        # and drops the word); the instruction's argument text stays
+        # out
+        for idx, para in enumerate(root.iter(_w("p")), start=1):
+            for keyword in _office_fields(para):
+                rows.append(
+                    f"paragraph {idx}: docx_field: {keyword}"
+                    if keyword else f"paragraph {idx}: docx_field")
+        # the property presence: the closed set's labels (the values
+        # stay out)
+        rows.extend(_office_property_rows(
+            "docx_property", core_root, app_root))
+        counts: Dict[str, int] = {}
+        for kind in OFFICE_EVIDENCE_KINDS:
+            if not kind.startswith("docx_"):
+                continue
+            n = sum(1 for row in rows if row.split(": ")[1] == kind)
+            if kind == "docx_insertion":
+                n = insertion_total
+            if n:
+                counts[kind] = n
+        return rows, counts
 
     def _part_segments(self, zf, name, limits, budget, resolver,
                        visible_kind, location_prefix) -> List[Segment]:
@@ -1415,11 +1530,568 @@ class _DocxExtractor(_Extractor):
 
 
 # ----------------------------------------------------------------------
+# 4.6 Office hidden content (v0.26.0) - closed vocabulary, rows and
+# the .xlsx / .pptx lanes
+# ----------------------------------------------------------------------
+#
+# An Office document is a zip of XML parts, so the stdlib zipfile and
+# the ElementTree read it the way the docx lane already does.  The
+# observation reports the hidden STRUCTURE: the kind words below, the
+# position (the docx paragraph, the xlsx sheet or the pptx slide
+# serial number - a name or a value never rides a row, both count as
+# body text), the format's own state words and the counts.  Content
+# the lanes read but never return (a comment's text, a note's text, a
+# defined name) is identified by a sha256 prefix instead.  No
+# judgment rides along: the H bits and the mask stay exactly as
+# v0.25.0 computed them, and the rows live in the evidence under the
+# "office" key only when at least one row exists.
+
+# The kind words the Office rows carry (closed set; the order is the
+# evidence order, grouped by kind).  Read the words from here - the
+# Tray and the MCP copy nothing.
+OFFICE_EVIDENCE_KINDS = (
+    "docx_comment", "docx_insertion", "docx_field", "docx_property",
+    "xlsx_hidden_sheet", "xlsx_hidden_row", "xlsx_hidden_col",
+    "xlsx_comment", "xlsx_defined_name", "xlsx_property",
+    "pptx_note", "pptx_hidden_slide", "pptx_shape_out_of_bounds",
+    "pptx_comment", "pptx_property",
+)
+
+# The property labels whose presence the Office rows report (closed
+# set; the labels are the format's own element names).  The values
+# never ride the rows.
+OFFICE_PROPERTY_LABELS = ("dc:creator", "cp:lastModifiedBy", "Company")
+
+# The sheet states the workbook calls hidden (the format's own state
+# words; anything else, the absent "visible" included, shows nothing).
+_XLSX_HIDDEN_STATES = ("hidden", "veryHidden")
+
+_SS_NS = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+_PR_NS = "http://schemas.openxmlformats.org/presentationml/2006/main"
+_R_NS = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+_RL_NS = "http://schemas.openxmlformats.org/package/2006/relationships"
+_EP_NS = ("http://schemas.openxmlformats.org/officeDocument/2006/"
+          "extended-properties")
+
+
+def _ss(tag): return f"{{{_SS_NS}}}{tag}"
+def _pr(tag): return f"{{{_PR_NS}}}{tag}"
+def _rpr(tag): return f"{{{_R_NS}}}{tag}"
+def _rl(tag): return f"{{{_RL_NS}}}{tag}"
+def _ep(tag): return f"{{{_EP_NS}}}{tag}"
+
+
+class _OfficeSegments(list):
+    """The Office extractors' segment list, carrying the office rows
+    and the per-kind counts the engine merges into the observation
+    (both stay unset when empty, so documents without the new
+    observations keep their 0.25.0 outputs byte for byte)."""
+
+    __slots__ = ("office_rows", "office_diagnostics")
+
+    def __init__(self):
+        super().__init__()
+        self.office_rows = []
+        self.office_diagnostics = {}
+
+
+def _office_sha(text):
+    """The 16 lowercase hex chars of the sha256 of one hidden text:
+    the identity without the content (the rows carry no text)."""
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
+
+
+def _office_bool(value):
+    """True/False for an OOXML on/off attribute word; None when the
+    word is absent or not one of the four the format names."""
+    if value is None:
+        return None
+    v = value.strip().lower()
+    if v in ("1", "true"):
+        return True
+    if v in ("0", "false"):
+        return False
+    return None
+
+
+def _office_field_keyword(instruction):
+    """The first word of one field instruction: the field's own type
+    word (PAGE, DATE, ...).  The rest of the instruction - the field's
+    argument text - never rides a row.  None when the first word is
+    not a plain ASCII word (an ``=`` formula field, a quoted lead)."""
+    text = (instruction or "").strip()
+    if not text:
+        return None
+    first = text.split()[0]
+    if not re.fullmatch(r"[A-Za-z][A-Za-z0-9]{0,31}", first):
+        return None
+    return first
+
+
+def _office_fields(para):
+    """The fields of one paragraph, document order: each fldSimple is
+    one field, each begin..end fldChar span is one field (a nested
+    begin restarts the span).  The value is the field's own type word,
+    or None when the instruction's first word is not a plain ASCII
+    word - the instruction's argument text stays out either way."""
+    fields = []
+    parts = []
+    for el in para.iter():
+        tag = el.tag
+        if tag == _w("fldSimple"):
+            fields.append(_office_field_keyword(el.get(_w("instr"))))
+        elif tag == _w("fldChar"):
+            kind = (el.get(_w("fldCharType")) or "").strip()
+            if kind == "begin":
+                parts = []
+            elif kind == "end":
+                fields.append(_office_field_keyword("".join(parts)))
+                parts = []
+        elif tag == _w("instrText"):
+            parts.append(el.text or "")
+    return fields
+
+
+def _office_part_path(base_dir, target):
+    """Resolve one relationship target against the source part's
+    directory (the OPC rules the lanes need): an absolute target drops
+    the leading slash, a relative one joins the base dir and collapses
+    the ./ and ../ segments."""
+    if target.startswith("/"):
+        parts = target[1:].split("/")
+    elif base_dir:
+        parts = base_dir.split("/") + target.split("/")
+    else:
+        parts = target.split("/")
+    out = []
+    for part in parts:
+        if part in ("", "."):
+            continue
+        if part == "..":
+            if out:
+                out.pop()
+            continue
+        out.append(part)
+    return "/".join(out)
+
+
+def _office_rels(zf, rels_name, limits, budget):
+    """``{Id: (type, resolved part path)}`` of one ``.rels`` part, in
+    the part's own document order; ``{}`` when the part is absent.  A
+    relationships part outside the package namespace is refused, the
+    way the WordprocessingML parts are."""
+    data = _read_zip_part(zf, rels_name, limits, budget)
+    if data is None:
+        return {}
+    root = _parse_bounded_xml(data)
+    if root.tag != _rl("Relationships"):
+        raise ExtractionRefused("unsupported_namespace")
+    base_dir = rels_name.rsplit("_rels/", 1)[0] \
+        if "_rels/" in rels_name else ""
+    out = {}
+    for rel in root.iter(_rl("Relationship")):
+        rid = rel.get("Id")
+        if not rid:
+            continue
+        out[rid] = (rel.get("Type") or "",
+                    _office_part_path(base_dir, rel.get("Target") or ""))
+    return out
+
+
+def _office_targets(rels, type_tail):
+    """The resolved part paths of the relationships whose Type ends
+    with ``type_tail`` (the tail after the last ``/``), in the rels
+    part's own order."""
+    return [target for rtype, target in rels.values()
+            if rtype.rpartition("/")[2] == type_tail]
+
+
+def _require_office_root(root, ns, expected):
+    """Refuse a part whose root element is not ``{ns}expected`` - the
+    same fail-closed shape the WordprocessingML parts get from
+    ``_require_word_root``: a part outside the standard namespace
+    parses fine but yields no observations, so it is refused as an
+    observation (code only) instead of being reported as parsed."""
+    if root.tag != f"{{{ns}}}{expected}":
+        raise ExtractionRefused("unsupported_namespace")
+
+
+def _office_expand_ceiling(path, limits):
+    """The expanded-bytes ceiling of one document: the expansion
+    ratio multiple of the compressed file's own size (read from the
+    stat, never from the zip's declared sizes)."""
+    return limits.max_expansion_ratio * os.stat(path).st_size
+
+
+def _office_property_rows(kind, core_root, app_root):
+    """The property presence rows: one row per label the closed set
+    names whose element carries non-whitespace text.  The position
+    mirrors the metadata segments' own ``core.xml / label`` shape."""
+    rows = []
+    core_labels = [label for label in OFFICE_PROPERTY_LABELS
+                   if label != "Company"]
+    app_labels = [label for label in OFFICE_PROPERTY_LABELS
+                  if label not in core_labels]
+    if core_root is not None:
+        for label in core_labels:
+            local = label.partition(":")[2]
+            tag = _dc(local) if label.startswith("dc:") else _cp(local)
+            for elem in core_root.iter(tag):
+                if (elem.text or "").strip():
+                    rows.append(f"core.xml / {label}: {kind}")
+                    break
+    if app_root is not None:
+        for label in app_labels:
+            for elem in app_root.iter(_ep(label)):
+                if (elem.text or "").strip():
+                    rows.append(f"app.xml / {label}: {kind}")
+                    break
+    return rows
+
+
+def _office_read_props(zf, limits, budget):
+    """``(core_root, app_root)`` of one Office document; each root is
+    None when the part is absent.  The docProps parts carry their own
+    namespaces and are parsed the way the docx lane parses core.xml:
+    bounded reads, no root-name claim."""
+    core_root = app_root = None
+    data = _read_zip_part(zf, "docProps/core.xml", limits, budget)
+    if data is not None:
+        core_root = _parse_bounded_xml(data)
+    data = _read_zip_part(zf, "docProps/app.xml", limits, budget)
+    if data is not None:
+        app_root = _parse_bounded_xml(data)
+    return core_root, app_root
+
+
+def _office_finish(rows, counts):
+    """The (segments, rows, diagnostics) tail the Office extractors
+    share: the rows and the counts ride the segment list only when at
+    least one row exists."""
+    segments = _OfficeSegments()
+    if rows:
+        segments.office_rows = rows
+        segments.office_diagnostics = {
+            kind: counts[kind] for kind in OFFICE_EVIDENCE_KINDS
+            if counts.get(kind)}
+    return segments
+
+
+class _XlsxExtractor(_Extractor):
+    """The .xlsx extractor (v0.26.0): the workbook's hidden sheets
+    and defined names, the sheet parts' hidden rows and columns, the
+    sheet comments and the property presence.  No cell value and no
+    sheet name rides the observation (both count as body text); the
+    comment texts ride their sha256 prefixes only."""
+
+    def __init__(self, read_limits: Optional[ReadLimits] = None):
+        self.read_limits = read_limits
+
+    def extract(self, path: Path) -> List[Segment]:
+        limits = _resolve_limits(self.read_limits)
+        _check_regular_file_size(path, limits)
+        rows = []
+        counts = {}
+        with zipfile.ZipFile(path) as zf:
+            infos = zf.infolist()
+            if len(infos) > limits.max_entries:
+                raise ExtractionRefused("too_many_entries")
+            seen = set()
+            for info in infos:
+                lowered = info.filename.lower()
+                if lowered in seen:
+                    raise ExtractionRefused("duplicate_part")
+                seen.add(lowered)
+            budget = {"total": 0,
+                      "expansion_ceiling": _office_expand_ceiling(
+                          path, limits)}
+            data = _read_zip_part(zf, "xl/workbook.xml", limits, budget)
+            if data is None:
+                raise ExtractionRefused("main_part_missing")
+            root = _parse_bounded_xml(data)
+            _require_office_root(root, _SS_NS, "workbook")
+            rels = _office_rels(zf, "xl/_rels/workbook.xml.rels",
+                                limits, budget)
+            # the sheet serials ride the workbook's own sheet order
+            for idx, sheet in enumerate(root.iter(_ss("sheet")), start=1):
+                state = (sheet.get("state") or "").strip()
+                if state in _XLSX_HIDDEN_STATES:
+                    rows.append(f"sheet {idx}: xlsx_hidden_sheet: {state}")
+            # the defined names: one row per name, the name itself
+            # hashed (an identifier can carry a message the way a
+            # sheet name can)
+            for defined in root.iter(_ss("definedName")):
+                local = defined.get("localSheetId")
+                pos = "workbook.xml"
+                if local is not None:
+                    try:
+                        sheet_idx = int(local) + 1
+                    except ValueError:
+                        sheet_idx = 0
+                    if sheet_idx >= 1:
+                        pos = f"sheet {sheet_idx}"
+                name = defined.get("name") or ""
+                rows.append(f"{pos}: xlsx_defined_name: "
+                            f"sha256 {_office_sha(name)}")
+            # per sheet part: the hidden rows and columns, then the
+            # comments the sheet's own relationships name
+            for idx, sheet in enumerate(root.iter(_ss("sheet")), start=1):
+                rid = sheet.get(_rpr("id"))
+                target = rels.get(rid, ("", ""))[1] if rid else ""
+                if not target:
+                    continue
+                data = _read_zip_part(zf, target, limits, budget)
+                if data is None:
+                    continue
+                sheet_root = _parse_bounded_xml(data)
+                _require_office_root(sheet_root, _SS_NS, "worksheet")
+                n_rows = sum(1 for row in sheet_root.iter(_ss("row"))
+                             if _office_bool(row.get("hidden")) is True)
+                if n_rows:
+                    rows.append(f"sheet {idx}: xlsx_hidden_row: "
+                                f"{n_rows} rows")
+                n_cols = 0
+                for col in sheet_root.iter(_ss("col")):
+                    if _office_bool(col.get("hidden")) is not True:
+                        continue
+                    try:
+                        lo = int(col.get("min") or "0")
+                        hi = int(col.get("max") or "0")
+                    except ValueError:
+                        continue
+                    if lo >= 1 and hi >= lo:
+                        n_cols += hi - lo + 1
+                if n_cols:
+                    rows.append(f"sheet {idx}: xlsx_hidden_col: "
+                                f"{n_cols} cols")
+                sheet_rels = _office_rels(
+                    zf, _office_rels_name(target), limits, budget)
+                for part in _office_targets(sheet_rels, "comments"):
+                    data = _read_zip_part(zf, part, limits, budget)
+                    if data is None:
+                        continue
+                    comments_root = _parse_bounded_xml(data)
+                    _require_office_root(comments_root, _SS_NS, "comments")
+                    for comment in comments_root.iter(_ss("comment")):
+                        ref = (comment.get("ref") or "").strip()
+                        text = "".join(
+                            (t.text or "")
+                            for t in comment.iter(_ss("t")))
+                        pos = f"sheet {idx}, cell {ref}" if ref \
+                            else f"sheet {idx}"
+                        rows.append(f"{pos}: xlsx_comment: "
+                                    f"sha256 {_office_sha(text)}")
+            core_root, app_root = _office_read_props(zf, limits, budget)
+            rows.extend(_office_property_rows(
+                "xlsx_property", core_root, app_root))
+        for kind in OFFICE_EVIDENCE_KINDS:
+            if kind.startswith("xlsx_"):
+                counts[kind] = sum(1 for row in rows
+                                   if row.split(": ")[1] == kind)
+        return _office_finish(rows, counts)
+
+
+def _office_rels_name(part):
+    """The .rels part name of one package part (the OPC naming: the
+    part's directory plus ``_rels/`` plus the base name plus
+    ``.rels``)."""
+    directory, _, base = part.rpartition("/")
+    return (f"{directory}/_rels/{base}.rels" if directory
+            else f"_rels/{base}.rels")
+
+
+class _PptxExtractor(_Extractor):
+    """The .pptx extractor (v0.26.0): the slides' hidden state, the
+    notes the slides carry, the shapes parked outside the slide's own
+    rectangle, the slide comments and the property presence.  The
+    note and comment texts ride their sha256 prefixes only; the
+    positions are the slide serial numbers the presentation's own
+    slide list names."""
+
+    # the presentation's default slide size (EMU) when the
+    # presentation part carries no sldSz element
+    _DEFAULT_SLIDE_CX = 12_192_000
+    _DEFAULT_SLIDE_CY = 6_858_000
+
+    # the top-level shapes the out-of-bounds check walks (a group's
+    # children stay out: their coordinates would need the
+    # chOff/chExt transform the lanes do not resolve)
+    _SHAPE_TAGS = frozenset({
+        _pr("sp"), _pr("pic"), _pr("graphicFrame"), _pr("cxnSp"),
+    })
+
+    def __init__(self, read_limits: Optional[ReadLimits] = None):
+        self.read_limits = read_limits
+
+    def extract(self, path: Path) -> List[Segment]:
+        limits = _resolve_limits(self.read_limits)
+        _check_regular_file_size(path, limits)
+        rows = []
+        counts = {}
+        with zipfile.ZipFile(path) as zf:
+            infos = zf.infolist()
+            if len(infos) > limits.max_entries:
+                raise ExtractionRefused("too_many_entries")
+            seen = set()
+            for info in infos:
+                lowered = info.filename.lower()
+                if lowered in seen:
+                    raise ExtractionRefused("duplicate_part")
+                seen.add(lowered)
+            budget = {"total": 0,
+                      "expansion_ceiling": _office_expand_ceiling(
+                          path, limits)}
+            data = _read_zip_part(zf, "ppt/presentation.xml",
+                                  limits, budget)
+            if data is None:
+                raise ExtractionRefused("main_part_missing")
+            root = _parse_bounded_xml(data)
+            _require_office_root(root, _PR_NS, "presentation")
+            slide_cx, slide_cy = self._slide_size(root)
+            rels = _office_rels(zf, "ppt/_rels/presentation.xml.rels",
+                                limits, budget)
+            visited_notes = set()
+            # the slide serials ride the presentation's own slide list
+            for idx, sld_id in enumerate(root.iter(_pr("sldId")), start=1):
+                rid = sld_id.get(_rpr("id"))
+                target = rels.get(rid, ("", ""))[1] if rid else ""
+                if not target:
+                    continue
+                data = _read_zip_part(zf, target, limits, budget)
+                if data is None:
+                    continue
+                slide_root = _parse_bounded_xml(data)
+                _require_office_root(slide_root, _PR_NS, "sld")
+                if _office_bool(slide_root.get("show")) is False:
+                    rows.append(f"slide {idx}: pptx_hidden_slide")
+                n_out = self._out_of_bounds(slide_root, slide_cx, slide_cy)
+                if n_out:
+                    rows.append(
+                        f"slide {idx}: pptx_shape_out_of_bounds: "
+                        f"{n_out} shapes")
+                slide_rels = _office_rels(
+                    zf, _office_rels_name(target), limits, budget)
+                for part in _office_targets(slide_rels, "notesSlide"):
+                    visited_notes.add(part.lower())
+                    text = self._notes_text(zf, part, limits, budget)
+                    if text is None:
+                        continue
+                    rows.append(f"slide {idx}: pptx_note: "
+                                f"sha256 {_office_sha(text)}")
+                for part in _office_targets(slide_rels, "comments"):
+                    data = _read_zip_part(zf, part, limits, budget)
+                    if data is None:
+                        continue
+                    comments_root = _parse_bounded_xml(data)
+                    _require_office_root(comments_root, _PR_NS, "cmLst")
+                    for comment in comments_root.iter(_pr("cm")):
+                        text_el = comment.find(_pr("text"))
+                        text = "".join(text_el.itertext()) \
+                            if text_el is not None else ""
+                        rows.append(f"slide {idx}: pptx_comment: "
+                                    f"sha256 {_office_sha(text)}")
+            # the notes parts no slide names: the notes ordinal rides
+            # the sorted part names (a malformed link must not hide
+            # the text it carries)
+            orphans = sorted(
+                name for name in zf.namelist()
+                if name.lower().startswith("ppt/notesslides/")
+                and name.lower().endswith(".xml")
+                and name.lower() not in visited_notes)
+            for ordinal, part in enumerate(orphans, start=1):
+                text = self._notes_text(zf, part, limits, budget)
+                if text is None:
+                    continue
+                rows.append(f"notesSlide {ordinal}: pptx_note: "
+                            f"sha256 {_office_sha(text)}")
+            core_root, app_root = _office_read_props(zf, limits, budget)
+            rows.extend(_office_property_rows(
+                "pptx_property", core_root, app_root))
+        for kind in OFFICE_EVIDENCE_KINDS:
+            if kind.startswith("pptx_"):
+                counts[kind] = sum(1 for row in rows
+                                   if row.split(": ")[1] == kind)
+        return _office_finish(rows, counts)
+
+    @staticmethod
+    def _slide_size(root):
+        """``(cx, cy)`` of one presentation: the sldSz element's own
+        integers, the defaults when the element or a value is absent
+        or malformed."""
+        sld_sz = root.find(_pr("sldSz"))
+        if sld_sz is None:
+            return (_PptxExtractor._DEFAULT_SLIDE_CX,
+                    _PptxExtractor._DEFAULT_SLIDE_CY)
+        try:
+            return (int(sld_sz.get("cx")), int(sld_sz.get("cy")))
+        except (TypeError, ValueError):
+            return (_PptxExtractor._DEFAULT_SLIDE_CX,
+                    _PptxExtractor._DEFAULT_SLIDE_CY)
+
+    @staticmethod
+    def _out_of_bounds(slide_root, slide_cx, slide_cy):
+        """How many of the slide's top-level shapes park entirely
+        outside the slide's rectangle: a shape whose box (the xfrm
+        off and ext) touches no point of ``[0, slide_cx] x
+        [0, slide_cy]``.  Shapes without an xfrm or with malformed
+        integers are not counted; a group's children stay out (the
+        group's own coordinates would need the chOff/chExt transform
+        the lanes do not resolve)."""
+        sp_tree = slide_root.find(_pr("cSld"))
+        if sp_tree is not None:
+            sp_tree = sp_tree.find(_pr("spTree"))
+        if sp_tree is None:
+            return 0
+        n = 0
+        for shape in list(sp_tree):
+            if shape.tag not in _PptxExtractor._SHAPE_TAGS:
+                continue
+            xfrm = None
+            sp_pr = shape.find(_pr("spPr"))
+            if sp_pr is not None:
+                xfrm = sp_pr.find(_a("xfrm"))
+            if xfrm is None:
+                xfrm = shape.find(_pr("xfrm"))
+            if xfrm is None:
+                continue
+            off = xfrm.find(_a("off"))
+            ext = xfrm.find(_a("ext"))
+            if off is None or ext is None:
+                continue
+            try:
+                x = int(off.get("x"))
+                y = int(off.get("y"))
+                cx = int(ext.get("cx"))
+                cy = int(ext.get("cy"))
+            except (TypeError, ValueError):
+                continue
+            if x >= slide_cx or y >= slide_cy \
+                    or x + cx <= 0 or y + cy <= 0:
+                n += 1
+        return n
+
+    @staticmethod
+    def _notes_text(zf, part, limits, budget):
+        """The author text of one notes part (the a:r runs' a:t texts,
+        the slide-number placeholder fields stay out), or None when
+        the part is absent or carries a wrong root."""
+        data = _read_zip_part(zf, part, limits, budget)
+        if data is None:
+            return None
+        notes_root = _parse_bounded_xml(data)
+        _require_office_root(notes_root, _PR_NS, "notes")
+        return "".join(
+            (t.text or "")
+            for run in notes_root.iter(_a("r"))
+            for t in run.findall(_a("t")))
+
+
+# ----------------------------------------------------------------------
 # 5. Engine
 # ----------------------------------------------------------------------
 
 class SieveLensEngine:
-    """Sieve Lens v0.25.0 observation engine."""
+    """Sieve Lens v0.26.0 observation engine."""
 
     def __init__(
         self,
@@ -1439,6 +2111,10 @@ class SieveLensEngine:
             ".html": _HtmlExtractor(self.read_limits),
             ".htm": _HtmlExtractor(self.read_limits),
             ".docx": _DocxExtractor(self.read_limits),
+            # v0.26.0 (the Office lanes): the hidden structure of the
+            # spreadsheet and the presentation packages
+            ".xlsx": _XlsxExtractor(self.read_limits),
+            ".pptx": _PptxExtractor(self.read_limits),
         }
 
     def get_extractor(self, extension: str) -> Optional[Extractor]:
@@ -1518,6 +2194,13 @@ class SieveLensEngine:
         evidence = self._collect_evidence(
             body_text, segments, meaningful_oob, mixed_tokens, payload_runs
         )
+        # v0.26.0 (the Office lanes): the office rows ride the evidence
+        # under their own key, only when at least one row exists, so
+        # documents without the new observations keep their 0.25.0
+        # evidence byte for byte
+        office_rows = getattr(segments, "office_rows", None)
+        if office_rows:
+            evidence["office"] = list(office_rows)
 
         diagnostics = {
             "zero_width_density": round(zw_density, 4),
@@ -1530,9 +2213,11 @@ class SieveLensEngine:
             diagnostics["encoding_name"] = encoding_name
         # an extractor may carry file-level diagnostic counts (the PDF
         # lane's color_unresolved / white_on_painted, the Markdown
-        # lane's md_unclosed_comment; keys appear only when the count
-        # is greater than zero, so existing outputs are unchanged)
-        for _attr in ("pdf_diagnostics", "md_diagnostics"):
+        # lane's md_unclosed_comment, the Office lanes' per-kind
+        # counts; keys appear only when the count is greater than
+        # zero, so existing outputs are unchanged)
+        for _attr in ("pdf_diagnostics", "md_diagnostics",
+                      "office_diagnostics"):
             extra_diagnostics = getattr(segments, _attr, None)
             if extra_diagnostics:
                 diagnostics.update(extra_diagnostics)
@@ -1740,6 +2425,15 @@ def format_report(obs: Observation) -> str:
     for key in ("H1", "H2", "H3", "H4", "H5", "H6", "H7"):
         lines.append(f"[{key}] {_LABELS[key]}")
         for line in obs.evidence.get(key, []):
+            lines.append(f"  - {line}")
+        lines.append("")
+    # v0.26.0 (the Office lanes): the office rows print as their own
+    # section, only when at least one row exists (documents without
+    # the new observations keep their 0.25.0 report byte for byte)
+    office_rows = obs.evidence.get("office")
+    if office_rows:
+        lines.append("[office] Office hidden content")
+        for line in office_rows:
             lines.append(f"  - {line}")
         lines.append("")
     lines.append("-" * 66)
@@ -2000,6 +2694,19 @@ def format_report_html(obs: Observation) -> str:
             body = '<div class="evidence-item">(no evidence)</div>'
         sections.append(
             f'<div class="section"><h3>[{key}] {html.escape(_LABELS[key])}</h3>{body}</div>'
+        )
+    # v0.26.0 (the Office lanes): the office rows print as their own
+    # section, only when at least one row exists (documents without
+    # the new observations keep their 0.25.0 report byte for byte)
+    office_rows = obs.evidence.get("office")
+    if office_rows:
+        body = "\n".join(
+            f'<div class="evidence-item">{render_markers_html(item)}</div>'
+            for item in office_rows
+        )
+        sections.append(
+            '<div class="section"><h3>[office] Office hidden content</h3>'
+            f"{body}</div>"
         )
     evidence_sections = "\n".join(sections)
 
