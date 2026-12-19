@@ -1,5 +1,40 @@
 # Changelog
 
+## [0.26.0] - 2026-12-19
+
+### Added
+- The Office packages join the observation: a `.xlsx` reports its
+  hidden sheets (`hidden` / `veryHidden`), its hidden rows and
+  columns, its sheet comments and its defined names; a `.pptx`
+  reports its presenter notes, its hidden slides, its shapes parked
+  entirely outside the slide's rectangle and its slide comments; both
+  report the presence of the document properties (`dc:creator`,
+  `cp:lastModifiedBy`, `Company`).  Every row carries the kind word,
+  the position (the sheet or the slide serial number, the docx
+  paragraph number) and the format's own state or count words - no
+  sheet name, cell value or comment text rides a row, and the texts
+  the lanes read but never return are named by a sha256 prefix.
+- The `.docx` lane gains the same shape for what it did not observe
+  before: the paragraphs its comments anchor to, the tracked-change
+  insertions, the field codes (the field's own type word - `PAGE`,
+  `DATE` - with the instruction's argument text left out) and the
+  presence of the author, the last-modifier and the company.  The
+  comment content, the footnotes and the concealment lanes ride
+  unchanged.
+- The office rows live in the evidence under the `office` key (the
+  text and the HTML reports print them as their own section) and the
+  per-kind counts ride the diagnostics, each key appearing only when
+  the count is greater than zero; the kind words are the closed set
+  `OFFICE_EVIDENCE_KINDS`, read from the module - nothing to copy.
+
+### Changed
+- The zip documents gain an expansion ceiling: the expanded bytes may
+  not cross `ReadLimits.max_expansion_ratio` (default 100) times the
+  compressed file's own size, and the reads stop at the crossing
+  (`expansion_ratio_exceeded` joins the refusal set, which is now
+  fourteen codes).  The entry-count, part and total bounds ride
+  unchanged.
+
 ## [0.25.0] - 2026-12-16
 
 ### Added

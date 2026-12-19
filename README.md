@@ -1,4 +1,4 @@
-# Sieve Lens v0.25.0
+# Sieve Lens v0.26.0
 
 **Invisible Prompt Observation Engine**
 
@@ -78,6 +78,7 @@ Mask format: `H1H2H3H4-H5H6H7` (e.g., `1000-100`).
 | `.md` | Plain text scanning plus comment observation (`%% ... %%`, `<!-- ... -->`) | none (core) |
 | `.html`, `.htm` | HTML with inline-style and `<style>` block concealment detection; optional external CSS resolution | none (core); `tinycss2` (optional) |
 | `.docx` | Body, comments, core properties, headers, footers, footnotes, endnotes; concealment observation (hidden-text formatting, near-invisible colour, tiny font, tracked deletions) | none (core) |
+| `.xlsx` / `.pptx` | Hidden-structure observation: hidden sheets, rows and columns, comments, defined names, presenter notes, hidden slides, shapes outside the slide, document properties — kinds, positions and counts only, no names, values or texts | none (core) |
 | `.pdf` | Body text, metadata, annotations, invisible text (Tr 3), Form XObject text (Tr 3 / raw stream) | `pypdf` (optional) |
 | `.png`, `.jpg`, `.jpeg`, `.gif`, `.bmp`, `.tif`, `.tiff`, `.webp` | Metadata (EXIF / PNG text / XMP) + OCR text | `Pillow`, `pytesseract` + tesseract binary + language packs (optional) |
 

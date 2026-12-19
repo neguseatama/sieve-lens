@@ -62,6 +62,9 @@ _SPEC_REFUSAL_CODES = frozenset({
     "part_too_large", "total_too_large", "too_many_elements",
     "doctype_not_allowed", "unsupported_encoding", "duplicate_part",
     "encrypted", "malformed_xml", "main_part_missing",
+    # v0.26.0 (the Office lanes): the expansion-ratio trip joins the
+    # closed set
+    "expansion_ratio_exceeded",
     "unsupported_namespace",
 })
 
@@ -69,6 +72,9 @@ _CORE_IMPORTS_ALLOWED = frozenset({
     "html", "html.parser", "re", "unicodedata", "zipfile",
     "xml.etree.ElementTree", "dataclasses", "pathlib", "typing",
     "os", "stat", "__future__",
+    # v0.26.0: hashlib joins the stdlib set - the Office lanes' rows
+    # name the hidden content by a sha256 prefix instead of the text
+    "hashlib",
 })
 
 _VOCAB_SHA256 = (
@@ -373,7 +379,8 @@ class TestL2T01PublicContract(L2Base):
             ("vanish", "low_contrast", "tiny_font", "tracked_deletion"))
 
     def test_refusal_codes_unchanged(self):
-        self.assertEqual(len(REFUSAL_CODES), 13)
+        # v0.26.0: the expansion-ratio trip joins; the count is 14
+        self.assertEqual(len(REFUSAL_CODES), 14)
         self.assertEqual(REFUSAL_CODES, _SPEC_REFUSAL_CODES)
 
     def test_evidence_format_pin(self):
@@ -1230,10 +1237,10 @@ class TestL2T12Pins(L2Base):
                     (REPO_ROOT / rel).read_bytes()).hexdigest()
                 self.assertEqual(actual, pin)
 
-    def test_version_is_0_25_0(self):
-        self.assertEqual(__version__, "0.25.0")
+    def test_version_is_0_26_0(self):
+        self.assertEqual(__version__, "0.26.0")
         text = (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
-        self.assertIn('version = "0.25.0"', text)
+        self.assertIn('version = "0.26.0"', text)
 
     def test_core_imports_stdlib_only(self):
         import ast
@@ -1469,6 +1476,8 @@ _L22_REFUSAL_ORDER = (
     "part_too_large", "total_too_large", "too_many_elements",
     "doctype_not_allowed", "unsupported_encoding", "duplicate_part",
     "encrypted", "malformed_xml", "main_part_missing",
+    # v0.26.0 (the Office lanes): the expansion-ratio trip joins
+    "expansion_ratio_exceeded",
     "unsupported_namespace")
 
 # the 8 kinds of the L3 §3.1 table: (part, expected root, inner XML)
@@ -1759,8 +1768,9 @@ class TestL22T07NonDestruction(L2Base):
 class TestL22T08RefusalCodesUnchanged(L2Base):
     """REFUSAL_CODES stays the closed set of 13; no new code."""
 
-    def test_thirteen_codes_unchanged(self):
-        self.assertEqual(len(REFUSAL_CODES), 13)
+    def test_fourteen_codes_unchanged(self):
+        # v0.26.0: the expansion-ratio trip joins; the count is 14
+        self.assertEqual(len(REFUSAL_CODES), 14)
         self.assertEqual(set(REFUSAL_CODES), set(_L22_REFUSAL_ORDER))
         self.assertEqual(REFUSAL_CODES, _SPEC_REFUSAL_CODES)
 
@@ -1772,19 +1782,19 @@ class TestL22T10VersionAndPins(L2Base):
 
     REPO = Path(__file__).resolve().parent.parent
 
-    def test_version_0250_is_consistent(self):
-        self.assertEqual(sieve_lens.__version__, "0.25.0")
+    def test_version_0260_is_consistent(self):
+        self.assertEqual(sieve_lens.__version__, "0.26.0")
         self.assertIn(
-            'version = "0.25.0"',
+            'version = "0.26.0"',
             (self.REPO / "pyproject.toml").read_text(encoding="utf-8"))
         self.assertIn(
-            "## [0.25.0]",
+            "## [0.26.0]",
             (self.REPO / "CHANGELOG.md").read_text(encoding="utf-8"))
         self.assertIn(
-            "# Sieve Lens v0.25.0",
+            "# Sieve Lens v0.26.0",
             (self.REPO / "README.md").read_text(encoding="utf-8"))
         self.assertIn(
-            "# Sieve Lens v0.25.0",
+            "# Sieve Lens v0.26.0",
             (self.REPO / "README.ja.md").read_text(encoding="utf-8"))
 
     def test_frozen_files_keep_their_bytes(self):

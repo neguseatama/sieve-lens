@@ -60,6 +60,9 @@ _CORE_IMPORTS_ALLOWED = frozenset({
     "html", "html.parser", "re", "unicodedata", "zipfile",
     "xml.etree.ElementTree", "dataclasses", "pathlib", "typing",
     "os", "stat", "__future__",
+    # v0.26.0: hashlib joins the stdlib set - the Office lanes' rows
+    # name the hidden content by a sha256 prefix instead of the text
+    "hashlib",
 })
 
 _SPEC_REFUSAL_CODES = frozenset({
@@ -67,6 +70,9 @@ _SPEC_REFUSAL_CODES = frozenset({
     "part_too_large", "total_too_large", "too_many_elements",
     "doctype_not_allowed", "unsupported_encoding", "duplicate_part",
     "encrypted", "malformed_xml", "main_part_missing",
+    # v0.26.0 (the Office lanes): the expansion-ratio trip joins the
+    # closed set
+    "expansion_ratio_exceeded",
     "unsupported_namespace",
 })
 
@@ -208,6 +214,8 @@ class TestL1T01ReadLimits(L1Base):
         self.assertEqual(lim.max_part_bytes, 32 * 1024 * 1024)
         self.assertEqual(lim.max_total_bytes, 128 * 1024 * 1024)
         self.assertEqual(lim.max_elements, 1000000)
+        # v0.26.0 (the Office lanes): the expansion ceiling multiplier
+        self.assertEqual(lim.max_expansion_ratio, 100)
 
     def test_limits_are_frozen(self):
         lim = ReadLimits()
@@ -216,7 +224,8 @@ class TestL1T01ReadLimits(L1Base):
 
     def test_non_positive_and_non_integer_values_raise(self):
         for field in ("max_file_bytes", "max_entries", "max_part_bytes",
-                      "max_total_bytes", "max_elements"):
+                      "max_total_bytes", "max_elements",
+                      "max_expansion_ratio"):
             for bad in (0, -1):
                 with self.assertRaises(ValueError, msg=(field, bad)):
                     ReadLimits(**{field: bad})
@@ -971,10 +980,10 @@ class TestL1T12Pins(L1Base):
                 (REPO_ROOT / rel).read_bytes()).hexdigest()
             self.assertEqual(actual, pin, msg=rel)
 
-    def test_version_is_0_25_0_everywhere(self):
-        self.assertEqual(__version__, "0.25.0")
+    def test_version_is_0_26_0_everywhere(self):
+        self.assertEqual(__version__, "0.26.0")
         text = (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
-        self.assertIn('version = "0.25.0"', text)
+        self.assertIn('version = "0.26.0"', text)
 
     def test_core_imports_are_stdlib_only(self):
         src = (REPO_ROOT / "sieve_lens.py").read_text(encoding="utf-8")

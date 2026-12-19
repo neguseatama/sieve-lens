@@ -1172,20 +1172,20 @@ class TestVisibleTextLNTFull(unittest.TestCase):
 
     def test_lnt10_version_pins_and_dependency_floor(self):
         import sieve_lens
-        self.assertEqual(sieve_lens.__version__, "0.25.0")
+        self.assertEqual(sieve_lens.__version__, "0.26.0")
         pyproject = (_ROOT / "pyproject.toml").read_text(encoding="utf-8")
-        self.assertIn('version = "0.25.0"', pyproject)
+        self.assertIn('version = "0.26.0"', pyproject)
         # the pypdf band (floor 4.0, ceiling 7.2) and the dependency
         # set are unchanged apart from the ceiling
         self.assertIn('pdf = ["pypdf>=4.0,<7.2"]', pyproject)
         self.assertIn("dependencies = []", pyproject)
         for name in ("README.md", "README.ja.md"):
             text = (_ROOT / name).read_text(encoding="utf-8")
-            self.assertIn("# Sieve Lens v0.25.0", text)
+            self.assertIn("# Sieve Lens v0.26.0", text)
         changelog = (_ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
         self.assertTrue(changelog.startswith(
-            "# Changelog\n\n## [0.25.0]"),
-            "CHANGELOG must start with the [0.25.0] section")
+            "# Changelog\n\n## [0.26.0]"),
+            "CHANGELOG must start with the [0.26.0] section")
 
 
 if __name__ == "__main__":
